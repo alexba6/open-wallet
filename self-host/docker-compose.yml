@@ -1,0 +1,140 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  open-wallet — self-hosted instance
+#
+#    cp .env.example .env      # then fill in the two secrets
+#    docker compose up -d --build
+#
+#  Only the proxy is reachable from the machine: PostgreSQL, Redis, the API
+#  and the web app stay on Docker's internal network.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Distinct from the development project (infra/docker-compose.dev.yml): the
+# same name would make them share volumes, hence the database.
+name: open-wallet-self-host
+
+x-restart: &restart
+  restart: unless-stopped
+
+x-database-url: &database-url postgresql://open_wallet:${POSTGRES_PASSWORD:?must be set in .env}@postgres:5432/open_wallet?schema=public
+
+services:
+  postgres:
+    <<: *restart
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: open_wallet
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?must be set in .env}
+      POSTGRES_DB: open_wallet
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U open_wallet -d open_wallet']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    <<: *restart
+    image: redis:7-alpine
+    # appendonly: sessions survive a container restart.
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Plays the migrations then stops. Same image as the API: the schema and the
+  # code that assumes it cannot diverge.
+  migrate:
+    image: ${OPEN_WALLET_IMAGE:-open-wallet}-api:${OPEN_WALLET_VERSION:-latest}
+    # The image is built by the `api` service, or pulled from a registry.
+    pull_policy: missing
+    working_dir: /migrate
+    command: ['node_modules/.bin/prisma', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: *database-url
+      CHECKPOINT_DISABLE: '1'
+      HOME: /tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *restart
+    image: ${OPEN_WALLET_IMAGE:-open-wallet}-api:${OPEN_WALLET_VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    environment:
+      NODE_ENV: production
+      TZ: ${TZ:-Europe/Paris}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      APP_URL: ${APP_URL:-http://localhost:8080}
+      OAUTH_PUBLIC_URL: ${OAUTH_PUBLIC_URL:-}
+      DATABASE_URL: *database-url
+      REDIS_URL: redis://redis:6379
+      SESSION_SECRET: ${SESSION_SECRET:?must be set in .env}
+      AUTH_PASSWORD_ENABLED: ${AUTH_PASSWORD_ENABLED:-true}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_LABEL: ${OIDC_LABEL:-SSO}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO', '/dev/null', 'http://127.0.0.1:3001/api/health']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  web:
+    <<: *restart
+    image: ${OPEN_WALLET_IMAGE:-open-wallet}-web:${OPEN_WALLET_VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    environment:
+      TZ: ${TZ:-Europe/Paris}
+      # Internal address, for server-side rendering only.
+      API_ORIGIN: http://api:3001
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-qO', '/dev/null', 'http://127.0.0.1:3000/login']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  # Web app and API on the same origin: the session cookie requires it.
+  proxy:
+    <<: *restart
+    image: caddy:2-alpine
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports:
+      - '${HTTP_PORT:-127.0.0.1:8080}:80'
+      - '${HTTPS_PORT:-127.0.0.1:8443}:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+  redis-data:
+  caddy-data:
+  caddy-config:

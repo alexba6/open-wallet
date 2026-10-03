@@ -1,0 +1,11 @@
+# `:80` serves plain HTTP. A domain name (SITE_ADDRESS=wallet.example.com) is
+# enough for Caddy to obtain and renew a TLS certificate.
+{$SITE_ADDRESS} {
+	encode
+
+	# The API, and the OAuth discovery documents it serves at the root.
+	@api path /api /api/* /.well-known/oauth-*
+	reverse_proxy @api api:3001
+
+	reverse_proxy web:3000
+}

@@ -1,0 +1,31 @@
+{
+  "name": "open-wallet",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Personal wealth tracking \u2014 monorepo",
+  "license": "AGPL-3.0-only",
+  "packageManager": "pnpm@10.18.3",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=10.18.3"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "clean": "turbo run clean && rm -rf node_modules",
+    "check": "biome check .",
+    "check:fix": "biome check --write .",
+    "ci:check": "biome ci .",
+    "infra:up": "docker compose --env-file .env -f infra/docker-compose.dev.yml up -d --remove-orphans",
+    "infra:down": "docker compose --env-file .env -f infra/docker-compose.dev.yml down --remove-orphans",
+    "infra:logs": "docker compose --env-file .env -f infra/docker-compose.dev.yml logs -f",
+    "infra:reset": "docker compose --env-file .env -f infra/docker-compose.dev.yml down -v --remove-orphans"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.5.8",
+    "turbo": "^2.10.10",
+    "typescript": "^5.9.3"
+  }
+}

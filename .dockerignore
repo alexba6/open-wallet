@@ -1,0 +1,23 @@
+# The build context is the whole monorepo: anything produced locally is
+# rebuilt inside the image, and nothing secret goes in.
+**/node_modules
+**/dist
+**/.next
+**/.turbo
+**/*.tsbuildinfo
+**/coverage
+.pnpm-store
+packages/db/src/generated
+
+**/.env
+**/.env.*
+!**/.env.example
+
+.git
+.github
+.agents
+.claude
+self-host
+docs
+infra/data
+backups

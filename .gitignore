@@ -1,0 +1,58 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Builds
+dist/
+build/
+out/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+
+# Turborepo
+.turbo/
+
+# Prisma — generated client, never committed
+packages/db/src/generated/
+
+# Environment — only the .env.example files are committed
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Tests
+coverage/
+test-results/
+playwright-report/
+blob-report/
+.playwright/
+
+# Reports produced by CI
+junit.xml
+
+# Settings specific to an assistant or a machine (`next dev` regenerates
+# AGENTS.md and CLAUDE.md in apps/web)
+.claude/
+.agents/
+.mcp.json
+CLAUDE.md
+AGENTS.md
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Local data (bind volumes, if any)
+infra/data/
+backups/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "ui": "tui",
+  "globalDependencies": ["packages/config/tsconfig/*.json"],
+  "globalEnv": ["NODE_ENV", "CI", "TZ"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", "!**/*.test.ts", "!**/*.spec.ts"],
+      "env": ["API_ORIGIN", "NEXT_PUBLIC_*"],
+      "passThroughEnv": ["DATABASE_URL"],
+      "outputs": [".next/**", "!.next/cache/**", "dist/**", "src/generated/**"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true,
+      "dependsOn": ["^build"],
+      "env": [
+        "API_ORIGIN",
+        "WEB_DEV_ORIGINS",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "S3_*",
+        "APP_URL",
+        "PORT",
+        "LOG_LEVEL"
+      ]
+    },
+    "typecheck": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    },
+    "test": {
+      "dependsOn": ["^build"],
+      "env": [
+        "DATABASE_URL",
+        "REDIS_URL",
+        "S3_*",
+        "APP_URL",
+        "PORT",
+        "LOG_LEVEL",
+        "SESSION_SECRET"
+      ],
+      "outputs": []
+    },
+    "test:e2e": {
+      "dependsOn": ["^build"],
+      "cache": false
+    },
+    "clean": {
+      "cache": false
+    }
+  }
+}

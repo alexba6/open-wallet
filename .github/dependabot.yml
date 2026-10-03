@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # Actions are pinned by hash: Dependabot is what moves them forward.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

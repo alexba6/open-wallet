@@ -1,0 +1,1084 @@
+// ═══════════════════════════════════════════════════════════════════════════
+//  packages/db/prisma/schema.prisma
+//
+//  Double-entry bookkeeping model, unified chart of accounts.
+//  Central invariant: for every Transaction, Σ(LedgerEntry.amountCents) = 0
+//  (guaranteed by a CONSTRAINT TRIGGER DEFERRABLE, see the ledger_invariants
+//  migration).
+//
+//  Sign convention: debit > 0, credit < 0.
+//    €45.90 card expense     →  [ EXPENSE:Groceries +4590 ; ASSET:Checking -4590 ]
+//    €2,400 salary           →  [ ASSET:Checking +240000 ; INCOME:Salary -240000 ]
+//    Checking → savings      →  [ ASSET:Savings +50000 ; ASSET:Checking -50000 ]
+//
+//  Structural consequence: "what was really spent" = sum of the entries on
+//  accounts of kind EXPENSE. A transfer touches no EXPENSE account, so it is
+//  excluded *by construction* — no need for an `excludeTransfers` flag that
+//  someone will one day forget to pass.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Prisma 7: the `prisma-client` generator emits TypeScript into our sources,
+// and the connection URL is no longer in this file — it lives in
+// prisma.config.ts for Migrate, and in the driver adapter for the client.
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+  runtime      = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  1. TENANCY & IDENTITY
+//
+//  Two authentication methods coexist on the same account:
+//    - OIDC:  `oidcSub` carries the identity, provisioned JIT at first sign-in;
+//    - local: `passwordHash` carries an argon2id digest.
+//
+//  Both columns are nullable — an account may have only one of them —, but an
+//  account with neither could no longer sign in: the local_password_auth
+//  migration adds a CHECK constraint that forbids it.
+// ───────────────────────────────────────────────────────────────────────────
+
+model Tenant {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique
+  timezone  String   @default("Europe/Paris")
+  currency  String   @default("EUR") @db.Char(3)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships       Membership[]
+  accounts          Account[]
+  paymentMethods    PaymentMethod[]
+  merchants         Merchant[]
+  transactions      Transaction[]
+  ledgerEntries     LedgerEntry[]
+  attachments       Attachment[]
+  ingestionJobs     IngestionJob[]
+  extractedDocs     ExtractedDocument[]
+  products          Product[]
+  productAliases    ProductAlias[]
+  receiptItems      ReceiptItem[]
+  priceObservations PriceObservation[]
+  budgets           Budget[]
+  recurringRules    RecurringRule[]
+  reconciliations   Reconciliation[]
+  balanceSnapshots  AccountBalanceSnapshot[]
+  netWorthSnapshots NetWorthSnapshot[]
+  savedViews        SavedView[]
+  tags              Tag[]
+  alerts            Alert[]
+  auditLogs         AuditLog[]
+  oauthGrants       OAuthGrant[]
+
+  @@map("tenants")
+}
+
+model User {
+  id          String    @id @default(uuid()) @db.Uuid
+  /// `sub` from the OIDC provider — immutable. Null on a purely local account.
+  oidcSub     String?   @unique
+  /// Always stored in lowercase: it is the local sign-in identifier.
+  email       String    @unique
+  displayName String?
+  avatarUrl   String?
+  locale      String    @default("en-GB")
+  lastLoginAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  /// argon2id digest, parameters included. Null on a purely OIDC account.
+  passwordHash      String?
+  /// Serves to date a rotation, not to force an expiry.
+  passwordUpdatedAt DateTime?
+
+  memberships     Membership[]
+  createdTxns     Transaction[]       @relation("TransactionCreatedBy")
+  updatedTxns     Transaction[]       @relation("TransactionUpdatedBy")
+  uploads         Attachment[]
+  reviews         ExtractedDocument[]
+  reconciliations Reconciliation[]
+  auditLogs       AuditLog[]
+  savedViews      SavedView[]
+  paymentMethods  PaymentMethod[]
+  oauthGrants     OAuthGrant[]
+
+  @@map("users")
+}
+
+enum MembershipRole {
+  OWNER // manages the tenant + members
+  ADMIN // everything but deleting the tenant
+  MEMBER // writes to financial data
+  VIEWER // read-only
+}
+
+model Membership {
+  id       String         @id @default(uuid()) @db.Uuid
+  tenantId String         @db.Uuid
+  userId   String         @db.Uuid
+  role     MembershipRole @default(MEMBER)
+  joinedAt DateTime       @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+  @@map("memberships")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  1 bis. OAUTH GRANTS (MCP server)
+//
+//  open-wallet is its own authorization server: an MCP client (claude.ai,
+//  Claude Code) gets a token after the user, signed in to open-wallet with a
+//  password or SSO, has consented on the dedicated screen.
+//
+//  Pending requests and authorization codes live in Redis: they last ten
+//  minutes and one minute. Only clients, grants and tokens, as digests, stay
+//  in the database.
+//
+//  These tables are read before a household context exists (the token is what
+//  establishes it): they go through the system client.
+// ───────────────────────────────────────────────────────────────────────────
+
+enum OAuthClientKind {
+  /// `client_id` is the URL of a metadata document to be read.
+  CIMD
+  /// Registered by the client itself (RFC 7591), identifier generated here.
+  DCR
+}
+
+/// An OAuth client, always public: it has no secret.
+model OAuthClient {
+  id                String          @id @default(uuid()) @db.Uuid
+  /// Identifier presented by the client: the URL of the document (CIMD) or
+  /// `owc_…` (DCR).
+  clientId          String          @unique
+  kind              OAuthClientKind
+  name              String
+  clientUri         String?
+  logoUri           String?
+  redirectUris      String[]
+  /// Date the CIMD document was last read, acting as a cache.
+  metadataFetchedAt DateTime?
+  createdAt         DateTime        @default(now())
+  lastUsedAt        DateTime?
+
+  grants OAuthGrant[]
+
+  @@map("oauth_clients")
+}
+
+/// A consent: this user authorized this client on this household.
+model OAuthGrant {
+  id         String    @id @default(uuid()) @db.Uuid
+  tenantId   String    @db.Uuid
+  userId     String    @db.Uuid
+  clientId   String    @db.Uuid
+  /// URL of the protected resource (RFC 8707): tokens are only valid for it.
+  resource   String
+  scopes     String[]
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+  /// Set by the user, or by the server when a code or a token is replayed.
+  revokedAt  DateTime?
+
+  tenant Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client OAuthClient  @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  tokens OAuthToken[]
+
+  @@index([userId])
+  @@index([tenantId])
+  @@map("oauth_grants")
+}
+
+enum OAuthTokenKind {
+  ACCESS
+  REFRESH
+}
+
+/// An issued token. Only its SHA-256 digest is kept.
+model OAuthToken {
+  id        String         @id @default(uuid()) @db.Uuid
+  grantId   String         @db.Uuid
+  kind      OAuthTokenKind
+  tokenHash String         @unique
+  expiresAt DateTime
+  /// Exchanged refresh token: presenting it again is a replay.
+  usedAt    DateTime?
+  createdAt DateTime       @default(now())
+
+  grant OAuthGrant @relation(fields: [grantId], references: [id], onDelete: Cascade)
+
+  @@index([grantId])
+  @@index([expiresAt])
+  @@map("oauth_tokens")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  2. CHART OF ACCOUNTS
+//
+//  STRUCTURING DECISION: a single tree for real accounts AND categories. A
+//  "category" is nothing but an account of kind EXPENSE or INCOME. The UI
+//  filters on `kind` to show two distinct screens; the engine only knows one
+//  abstraction.
+//
+//  Gain: transfers, reconciliations, budgets, aggregates and future accounts
+//  (brokerage, mortgage, crypto) work without a new table.
+// ───────────────────────────────────────────────────────────────────────────
+
+enum AccountKind {
+  ASSET // what is owned     (debit: + increases)
+  LIABILITY // what is owed      (credit: - increases the debt)
+  INCOME // income            (credit)
+  EXPENSE // expenses = categories (debit)
+  EQUITY // opening balance, reconciliation differences
+}
+
+enum AccountSubtype {
+  CHECKING
+  SAVINGS
+  CASH
+  CREDIT_CARD
+  LOAN
+  BROKERAGE
+  LIFE_INSURANCE
+  CRYPTO
+  REAL_ESTATE
+  OTHER
+}
+
+model Account {
+  id       String  @id @default(uuid()) @db.Uuid
+  tenantId String  @db.Uuid
+  parentId String? @db.Uuid
+
+  kind    AccountKind
+  subtype AccountSubtype?
+  name    String
+  /// Stable, used as a key by the seed and the categorization rules. E.g.
+  /// "expense.food.groceries", "asset.checking-account"
+  slug    String
+  /// Materialized path, maintained by the app: "expense/food/groceries". Makes
+  /// "everything under Food" a single indexed LIKE.
+  path    String
+
+  currency String @default("EUR") @db.Char(3)
+
+  /// true = technical account that cannot be deleted (equity.opening,
+  /// equity.rounding)
+  isSystem            Boolean @default(false)
+  isArchived          Boolean @default(false)
+  /// Excludes the account from the net worth computation (e.g. pass-through
+  /// account)
+  excludeFromNetWorth Boolean @default(false)
+
+  icon        String?
+  color       String?
+  institution String? // name of the bank
+  ibanLast4   String? @db.Char(4)
+  position    Int     @default(0)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  tenant            Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  parent            Account?                 @relation("AccountTree", fields: [parentId], references: [id])
+  children          Account[]                @relation("AccountTree")
+  entries           LedgerEntry[]
+  paymentMethods    PaymentMethod[]
+  budgetLines       BudgetLine[]
+  reconciliations   Reconciliation[]
+  balanceSnapshots  AccountBalanceSnapshot[]
+  merchantDefaults  Merchant[]               @relation("MerchantDefaultCategory")
+  productDefaults   Product[]                @relation("ProductDefaultCategory")
+  recurringCategory RecurringRule[]          @relation("RecurringCategory")
+  recurringAccount  RecurringRule[]          @relation("RecurringAccount")
+  extractedLines    ExtractedLine[]
+
+  @@unique([tenantId, slug])
+  /// Target of the composite FK of entries: the database then guarantees that
+  /// an entry cannot target the account of another household, whatever the code
+  /// does.
+  @@unique([id, tenantId])
+  @@index([tenantId, kind, isArchived])
+  @@index([tenantId, path])
+  @@index([parentId])
+  @@map("accounts")
+}
+
+enum PaymentMethodType {
+  CARD
+  TRANSFER
+  DIRECT_DEBIT
+  CASH
+  CHECK
+  OTHER
+}
+
+/// Payment method attached to an account. Also useful for OCR: a receipt
+/// mentioning "CARD ****4412" is automatically attached to the right account.
+model PaymentMethod {
+  id          String            @id @default(uuid()) @db.Uuid
+  tenantId    String            @db.Uuid
+  accountId   String            @db.Uuid
+  ownerUserId String?           @db.Uuid
+  type        PaymentMethodType
+  label       String
+  last4       String?           @db.Char(4)
+  isDefault   Boolean           @default(false)
+  isArchived  Boolean           @default(false)
+  createdAt   DateTime          @default(now())
+
+  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account      Account         @relation(fields: [accountId], references: [id])
+  owner        User?           @relation(fields: [ownerUserId], references: [id])
+  transactions Transaction[]
+  recurring    RecurringRule[]
+
+  @@index([tenantId, accountId])
+  @@map("payment_methods")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  3. MERCHANTS
+// ───────────────────────────────────────────────────────────────────────────
+
+model Merchant {
+  id                String   @id @default(uuid()) @db.Uuid
+  tenantId          String   @db.Uuid
+  name              String
+  /// lowercase, without accents or punctuation — OCR matching key
+  normalizedName    String
+  defaultCategoryId String?  @db.Uuid
+  logoUrl           String?
+  website           String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  tenant            Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  defaultCategory   Account?            @relation("MerchantDefaultCategory", fields: [defaultCategoryId], references: [id])
+  aliases           MerchantAlias[]
+  transactions      Transaction[]
+  priceObservations PriceObservation[]
+  extractedDocs     ExtractedDocument[]
+  recurringRules    RecurringRule[]
+
+  @@unique([tenantId, normalizedName])
+  @@map("merchants")
+}
+
+/// "FRESHMART 4478" → FreshMart. `occurrences` is used to sort matching
+/// candidates.
+model MerchantAlias {
+  id          String   @id @default(uuid()) @db.Uuid
+  merchantId  String   @db.Uuid
+  pattern     String
+  occurrences Int      @default(1)
+  createdAt   DateTime @default(now())
+
+  merchant Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  @@unique([merchantId, pattern])
+  @@index([pattern])
+  @@map("merchant_aliases")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  4. TRANSACTIONS & GRAND LIVRE
+// ───────────────────────────────────────────────────────────────────────────
+
+enum TransactionKind {
+  EXPENSE
+  INCOME
+  TRANSFER
+  ADJUSTMENT // reconciliation difference
+  OPENING_BALANCE
+}
+
+enum TransactionStatus {
+  DRAFT // from OCR, awaiting human validation → OUT of balances
+  PENDING // recorded, not yet debited by the bank → included, flagged
+  POSTED // final
+  VOID // voided (kept for auditing)
+}
+
+enum TransactionSource {
+  MANUAL
+  OCR_RECEIPT
+  OCR_INVOICE
+  OCR_STATEMENT
+  RECURRING_ENGINE
+  RECONCILIATION
+}
+
+model Transaction {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+
+  kind   TransactionKind
+  status TransactionStatus @default(POSTED)
+  source TransactionSource @default(MANUAL)
+
+  /// Accounting date (that of the statement) — the one driving balances.
+  bookedAt   DateTime  @db.Date
+  /// Actual purchase date when it differs (receipt dated the 12th, debited the
+  /// 14th).
+  occurredAt DateTime? @db.Date
+
+  description String
+  note        String?
+
+  /// "Displayed" amount, always positive. The direction is carried by `kind`.
+  /// Redundant with the entries, but essential for fast sorting/filtering.
+  amountCents BigInt
+  currency    String @default("EUR") @db.Char(3)
+
+  merchantId      String? @db.Uuid
+  paymentMethodId String? @db.Uuid
+  recurringRuleId String? @db.Uuid
+
+  /// sha256(accountId|bookedAt|amountCents|normalizedLabel) — import dedup.
+  dedupHash           String?
+  extractedDocumentId String? @db.Uuid
+
+  createdById String?   @db.Uuid
+  updatedById String?   @db.Uuid
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  tenant            Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  merchant          Merchant?          @relation(fields: [merchantId], references: [id])
+  paymentMethod     PaymentMethod?     @relation(fields: [paymentMethodId], references: [id])
+  recurringRule     RecurringRule?     @relation(fields: [recurringRuleId], references: [id])
+  extractedDocument ExtractedDocument? @relation(fields: [extractedDocumentId], references: [id])
+  createdBy         User?              @relation("TransactionCreatedBy", fields: [createdById], references: [id])
+  updatedBy         User?              @relation("TransactionUpdatedBy", fields: [updatedById], references: [id])
+
+  entries        LedgerEntry[]
+  items          ReceiptItem[]
+  attachments    Attachment[]
+  tags           TagOnTransaction[]
+  observations   PriceObservation[]
+  reconciliation Reconciliation?    @relation("ReconciliationAdjustment")
+
+  @@unique([tenantId, dedupHash])
+  /// Same reason as on `accounts`: target of the composite FK of entries.
+  @@unique([id, tenantId])
+  @@index([tenantId, bookedAt(sort: Desc)])
+  @@index([tenantId, status, kind, bookedAt(sort: Desc)])
+  @@index([tenantId, merchantId])
+  @@map("transactions")
+}
+
+/// Ledger entry. This is THE source of truth for balances. `tenantId`,
+/// `accountId` and `bookedAt` are denormalized from the transaction to allow
+/// index-only scans on aggregates. A trigger keeps them in sync
+/// (ledger_invariants migration).
+model LedgerEntry {
+  id            String @id @default(uuid()) @db.Uuid
+  tenantId      String @db.Uuid
+  transactionId String @db.Uuid
+  accountId     String @db.Uuid
+
+  /// Signed. Debit > 0, credit < 0. Σ per transaction = 0.
+  amountCents BigInt
+  currency    String   @default("EUR") @db.Char(3)
+  bookedAt    DateTime @db.Date
+  memo        String?
+  position    Int      @default(0)
+
+  /// Composite relations: the database guarantees that an entry cannot target
+  /// the account or the transaction of another household, regardless of the
+  /// code.
+  transaction Transaction @relation(fields: [transactionId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  account     Account     @relation(fields: [accountId, tenantId], references: [id, tenantId])
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, bookedAt])
+  @@index([tenantId, bookedAt])
+  @@index([transactionId])
+  @@map("ledger_entries")
+}
+
+model Tag {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  name      String
+  color     String?
+  createdAt DateTime @default(now())
+
+  tenant       Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  transactions TagOnTransaction[]
+
+  @@unique([tenantId, name])
+  @@map("tags")
+}
+
+model TagOnTransaction {
+  transactionId String @db.Uuid
+  tagId         String @db.Uuid
+
+  transaction Transaction @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  tag         Tag         @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([transactionId, tagId])
+  @@map("tags_on_transactions")
+}
+
+/// Saved filters, for example "real expenses" vs "transfers". The payload is
+/// the same object as the one serialized in the URL on the front end (nuqs).
+model SavedView {
+  id        String   @id @default(uuid()) @db.Uuid
+  tenantId  String   @db.Uuid
+  userId    String?  @db.Uuid // null = shared within the household
+  name      String
+  icon      String?
+  filters   Json
+  isPinned  Boolean  @default(false)
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("saved_views")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  5. RAPPROCHEMENT & SNAPSHOTS
+// ───────────────────────────────────────────────────────────────────────────
+
+enum ReconciliationStatus {
+  OPEN
+  BALANCED
+  ADJUSTED // an ADJUSTMENT was generated against equity.rounding
+}
+
+model Reconciliation {
+  id                      String               @id @default(uuid()) @db.Uuid
+  tenantId                String               @db.Uuid
+  accountId               String               @db.Uuid
+  statementDate           DateTime             @db.Date
+  /// Balance read on the bank statement
+  statementBalanceCents   BigInt
+  /// Balance computed from the ledger on that date
+  computedBalanceCents    BigInt
+  differenceCents         BigInt
+  status                  ReconciliationStatus @default(OPEN)
+  adjustmentTransactionId String?              @unique @db.Uuid
+  createdById             String?              @db.Uuid
+  createdAt               DateTime             @default(now())
+  closedAt                DateTime?
+
+  tenant                Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account               Account      @relation(fields: [accountId], references: [id])
+  adjustmentTransaction Transaction? @relation("ReconciliationAdjustment", fields: [adjustmentTransactionId], references: [id])
+  createdBy             User?        @relation(fields: [createdById], references: [id])
+
+  @@unique([accountId, statementDate])
+  @@map("reconciliations")
+}
+
+/// Recomputable cache. The ledger remains the source of truth: a
+/// `snapshots:rebuild --from=YYYY-MM-DD` command must always exist.
+model AccountBalanceSnapshot {
+  id           String   @id @default(uuid()) @db.Uuid
+  tenantId     String   @db.Uuid
+  accountId    String   @db.Uuid
+  onDate       DateTime @db.Date
+  balanceCents BigInt
+  computedAt   DateTime @default(now())
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, onDate])
+  @@index([tenantId, onDate])
+  @@map("account_balance_snapshots")
+}
+
+model NetWorthSnapshot {
+  id               String   @id @default(uuid()) @db.Uuid
+  tenantId         String   @db.Uuid
+  onDate           DateTime @db.Date
+  assetsCents      BigInt
+  liabilitiesCents BigInt
+  netCents         BigInt
+  computedAt       DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, onDate])
+  @@map("net_worth_snapshots")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  6. BUDGETS
+// ───────────────────────────────────────────────────────────────────────────
+
+enum BudgetPeriod {
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+model Budget {
+  id        String       @id @default(uuid()) @db.Uuid
+  tenantId  String       @db.Uuid
+  name      String
+  period    BudgetPeriod @default(MONTHLY)
+  startsOn  DateTime     @db.Date
+  endsOn    DateTime?    @db.Date
+  isActive  Boolean      @default(true)
+  createdAt DateTime     @default(now())
+  updatedAt DateTime     @updatedAt
+
+  tenant Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  lines  BudgetLine[]
+
+  @@map("budgets")
+}
+
+model BudgetLine {
+  id          String  @id @default(uuid()) @db.Uuid
+  budgetId    String  @db.Uuid
+  /// Account of kind EXPENSE (or INCOME for an income target). The budget
+  /// applies to the whole subtree through Account.path.
+  accountId   String  @db.Uuid
+  amountCents BigInt
+  /// Carries the unspent remainder over to the next period
+  rollover    Boolean @default(false)
+
+  budget  Budget  @relation(fields: [budgetId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id])
+
+  @@unique([budgetId, accountId])
+  @@map("budget_lines")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  7. RECURRING & SUBSCRIPTIONS
+//  A single table for manual and detected rules: a detected candidate is a
+//  rule in status CANDIDATE that the user promotes to ACTIVE.
+// ───────────────────────────────────────────────────────────────────────────
+
+enum RecurrenceFrequency {
+  WEEKLY
+  BIWEEKLY
+  MONTHLY
+  BIMONTHLY
+  QUARTERLY
+  SEMIANNUAL
+  YEARLY
+}
+
+enum RecurringSource {
+  MANUAL
+  DETECTED
+}
+
+enum RecurringStatus {
+  CANDIDATE // suggested by the engine, awaiting confirmation
+  ACTIVE
+  PAUSED
+  CANCELLED
+  DISMISSED // rejected candidate — do not suggest it again
+}
+
+model RecurringRule {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+  label    String
+
+  merchantId        String? @db.Uuid
+  categoryAccountId String? @db.Uuid
+  accountId         String? @db.Uuid
+  paymentMethodId   String? @db.Uuid
+
+  frequency     RecurrenceFrequency
+  intervalCount Int                 @default(1)
+  dayOfMonth    Int?
+  anchorDate    DateTime            @db.Date
+
+  expectedAmountCents BigInt
+  /// Tolerance on the amount, in basis points (1000 = 10%).
+  amountToleranceBps  Int    @default(1000)
+
+  nextExpectedOn DateTime? @db.Date
+  lastSeenOn     DateTime? @db.Date
+  /// Number of occurrences used for the detection
+  sampleSize     Int?
+  confidence     Float?
+
+  source      RecurringSource @default(MANUAL)
+  status      RecurringStatus @default(ACTIVE)
+  confirmedAt DateTime?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  tenant          Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  merchant        Merchant?      @relation(fields: [merchantId], references: [id])
+  categoryAccount Account?       @relation("RecurringCategory", fields: [categoryAccountId], references: [id])
+  account         Account?       @relation("RecurringAccount", fields: [accountId], references: [id])
+  paymentMethod   PaymentMethod? @relation(fields: [paymentMethodId], references: [id])
+  transactions    Transaction[]
+
+  @@index([tenantId, status, nextExpectedOn])
+  @@map("recurring_rules")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  8. ATTACHMENTS & INGESTION PIPELINE
+// ───────────────────────────────────────────────────────────────────────────
+
+model Attachment {
+  id            String  @id @default(uuid()) @db.Uuid
+  tenantId      String  @db.Uuid
+  transactionId String? @db.Uuid
+
+  bucket       String
+  storageKey   String  @unique
+  originalName String
+  mimeType     String
+  sizeBytes    Int
+  /// Dedup: photographing the same receipt again does not trigger a paid OCR.
+  sha256       String
+  pageCount    Int?
+  thumbnailKey String?
+
+  uploadedById String?   @db.Uuid
+  createdAt    DateTime  @default(now())
+  deletedAt    DateTime?
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  transaction  Transaction?  @relation(fields: [transactionId], references: [id])
+  uploadedBy   User?         @relation(fields: [uploadedById], references: [id])
+  ingestionJob IngestionJob?
+
+  @@unique([tenantId, sha256])
+  @@index([tenantId, transactionId])
+  @@map("attachments")
+}
+
+enum DocumentType {
+  RECEIPT // shop receipt
+  INVOICE // invoice
+  BANK_STATEMENT // bank statement
+  UNKNOWN
+}
+
+enum IngestionStatus {
+  QUEUED
+  PROCESSING
+  NEEDS_REVIEW // extraction OK → human validation queue
+  VALIDATED
+  REJECTED
+  FAILED
+}
+
+model IngestionJob {
+  id           String          @id @default(uuid()) @db.Uuid
+  tenantId     String          @db.Uuid
+  attachmentId String          @unique @db.Uuid
+  documentType DocumentType    @default(UNKNOWN)
+  status       IngestionStatus @default(QUEUED)
+
+  provider    String? // "mistral"
+  model       String? // "mistral-ocr-latest"
+  attempts    Int     @default(0)
+  lastError   String?
+  /// Raw response kept: parsing can be replayed without paying for OCR again.
+  rawResponse Json?
+  /// Cost in micro-dollars, to track OCR spending
+  costMicros  Int?
+
+  queuedAt   DateTime  @default(now())
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  tenant     Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  attachment Attachment         @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+  extraction ExtractedDocument?
+
+  @@index([tenantId, status, queuedAt])
+  @@map("ingestion_jobs")
+}
+
+/// Normalized result of the extraction, editable by a human before validation.
+/// A POSTED Transaction is NEVER created directly from OCR.
+model ExtractedDocument {
+  id             String @id @default(uuid()) @db.Uuid
+  tenantId       String @db.Uuid
+  ingestionJobId String @unique @db.Uuid
+
+  documentType    DocumentType
+  merchantNameRaw String?
+  merchantId      String?      @db.Uuid
+  documentDate    DateTime?    @db.Date
+  documentNumber  String?
+  totalCents      BigInt?
+  taxCents        BigInt?
+  currency        String       @default("EUR") @db.Char(3)
+  /// Overall confidence returned by the model (0..1)
+  confidence      Float?
+  /// Full normalized payload, including bounding boxes for the review UI
+  payload         Json?
+
+  reviewedById String?   @db.Uuid
+  reviewedAt   DateTime?
+  reviewNote   String?
+
+  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  ingestionJob IngestionJob    @relation(fields: [ingestionJobId], references: [id], onDelete: Cascade)
+  merchant     Merchant?       @relation(fields: [merchantId], references: [id])
+  reviewedBy   User?           @relation(fields: [reviewedById], references: [id])
+  lines        ExtractedLine[]
+  transactions Transaction[]
+
+  @@index([tenantId, reviewedAt])
+  @@map("extracted_documents")
+}
+
+/// An extracted line. Serves BOTH cases:
+/// - receipt/invoice → an item (rawLabel, quantity, unitPrice)
+/// - bank statement → an operation (bookedAt, rawLabel, amount)
+model ExtractedLine {
+  id                  String @id @default(uuid()) @db.Uuid
+  extractedDocumentId String @db.Uuid
+  lineIndex           Int
+
+  rawLabel       String
+  quantity       Decimal? @db.Decimal(12, 3)
+  unitPriceCents BigInt?
+  totalCents     BigInt?
+  discountCents  BigInt   @default(0)
+
+  /// Filled in for bank statements
+  bookedAt DateTime? @db.Date
+
+  productId                String? @db.Uuid
+  categoryAccountId        String? @db.Uuid
+  confidence               Float?
+  /// Existing transaction identified as a duplicate (statement import)
+  duplicateOfTransactionId String? @db.Uuid
+  /// Unticked = the line will not be imported
+  isSelected               Boolean @default(true)
+
+  extractedDocument ExtractedDocument @relation(fields: [extractedDocumentId], references: [id], onDelete: Cascade)
+  product           Product?          @relation(fields: [productId], references: [id])
+  categoryAccount   Account?          @relation(fields: [categoryAccountId], references: [id])
+
+  @@unique([extractedDocumentId, lineIndex])
+  @@map("extracted_lines")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  9. PRODUCTS, ITEMS & PRICES
+// ───────────────────────────────────────────────────────────────────────────
+
+enum ProductUnit {
+  UNIT
+  KILOGRAM
+  GRAM
+  LITER
+  MILLILITER
+}
+
+model Product {
+  id                String      @id @default(uuid()) @db.Uuid
+  tenantId          String      @db.Uuid
+  canonicalLabel    String
+  normalizedLabel   String
+  ean               String?
+  brand             String?
+  unit              ProductUnit @default(UNIT)
+  /// Size of one unit sold, expressed in `unit`: 1.5 (LITER) for a 1.5 L
+  /// bottle, 500 (GRAM) for a 500 g pack. Null = sold by the unit of measure
+  /// itself (loose, per kg). Used for the normalized price.
+  referenceQuantity Decimal?    @db.Decimal(12, 3)
+  defaultCategoryId String?     @db.Uuid
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  tenant          Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  defaultCategory Account?           @relation("ProductDefaultCategory", fields: [defaultCategoryId], references: [id])
+  aliases         ProductAlias[]
+  receiptItems    ReceiptItem[]
+  observations    PriceObservation[]
+  extractedLines  ExtractedLine[]
+
+  @@unique([tenantId, normalizedLabel])
+  /// Target of the composite FKs (aliases): the household is part of the
+  /// reference.
+  @@unique([id, tenantId])
+  @@index([tenantId, ean])
+  @@map("products")
+}
+
+/// "COLA ZERO 1L5" in one store = "COLA-ZERO 1.5L" in another. Other name of a
+/// product: old spelling after a merge or a rename, receipt label later on.
+/// Unique per household on its normalized form — one label cannot designate two
+/// products. `tenantId` is not redundant with the product: without it, the
+/// scoping extension would let the table through unfiltered
+/// (product_aliases_tenant migration).
+model ProductAlias {
+  id              String   @id @default(uuid()) @db.Uuid
+  tenantId        String   @db.Uuid
+  productId       String   @db.Uuid
+  rawLabel        String
+  normalizedLabel String
+  merchantId      String?  @db.Uuid
+  occurrences     Int      @default(1)
+  createdAt       DateTime @default(now())
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// Composite FK: an alias cannot designate the product of another household.
+  product Product @relation(fields: [productId, tenantId], references: [id, tenantId], onDelete: Cascade)
+
+  @@unique([tenantId, normalizedLabel])
+  @@unique([productId, rawLabel])
+  @@index([rawLabel])
+  @@map("product_aliases")
+}
+
+/// Item line of an expense: a descriptive detail, never an entry. The ledger
+/// does not read it; Σ(totalCents) may differ from Transaction.amountCents
+/// (partial entry of a large receipt) — the gap is flagged on screen, not
+/// refused. `totalCents` = round(quantity × unitPriceCents) − discountCents,
+/// computed by the domain. Positivity CHECK: receipt_items_integrity migration.
+model ReceiptItem {
+  id            String  @id @default(uuid()) @db.Uuid
+  tenantId      String  @db.Uuid
+  transactionId String  @db.Uuid
+  productId     String? @db.Uuid
+
+  lineIndex      Int
+  rawLabel       String
+  quantity       Decimal @default(1) @db.Decimal(12, 3)
+  unitPriceCents BigInt
+  totalCents     BigInt
+  discountCents  BigInt  @default(0)
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  /// Composite FK, as on entries: an item cannot target the transaction of
+  /// another household, whatever the code does.
+  transaction Transaction @relation(fields: [transactionId, tenantId], references: [id, tenantId], onDelete: Cascade)
+  product     Product?    @relation(fields: [productId], references: [id])
+
+  @@unique([transactionId, lineIndex])
+  @@index([tenantId, productId])
+  @@map("receipt_items")
+}
+
+/// Time series of prices, derived from validated ReceiptItems. This is the
+/// table feeding the 3 alerts.
+model PriceObservation {
+  id         String   @id @default(uuid()) @db.Uuid
+  tenantId   String   @db.Uuid
+  productId  String   @db.Uuid
+  merchantId String?  @db.Uuid
+  observedAt DateTime @db.Date
+
+  unitPriceCents       BigInt
+  /// Price brought back to the reference unit (€/kg, €/L) — the only reliable
+  /// comparison.
+  normalizedPriceCents BigInt?
+  quantity             Decimal @db.Decimal(12, 3)
+
+  sourceTransactionId String? @db.Uuid
+
+  tenant            Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  product           Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  merchant          Merchant?    @relation(fields: [merchantId], references: [id])
+  sourceTransaction Transaction? @relation(fields: [sourceTransactionId], references: [id])
+
+  @@index([tenantId, productId, observedAt(sort: Desc)])
+  @@index([tenantId, merchantId, productId])
+  @@map("price_observations")
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+//  10. ALERTS & AUDIT
+// ───────────────────────────────────────────────────────────────────────────
+
+enum AlertType {
+  PRICE_INCREASE // "+18% on this product in 6 months"
+  CHEAPER_ELSEWHERE // "you already paid 12% less for it at X"
+  PERSONAL_INFLATION // "your typical basket went up 4.2% over 12 months"
+  BUDGET_OVERRUN
+  RECURRING_MISSED
+  RECURRING_AMOUNT_CHANGED
+  RECONCILIATION_DRIFT
+}
+
+enum AlertSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+model Alert {
+  id       String        @id @default(uuid()) @db.Uuid
+  tenantId String        @db.Uuid
+  type     AlertType
+  severity AlertSeverity @default(INFO)
+  title    String
+  body     String?
+  /// Structured data: { productId, oldPrice, newPrice, deltaBps, ... }
+  payload  Json?
+  /// Dedup key: do not alert twice on the same fact
+  dedupKey String
+
+  readAt      DateTime?
+  dismissedAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, dedupKey])
+  @@index([tenantId, dismissedAt, createdAt(sort: Desc)])
+  @@map("alerts")
+}
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  RESTORE
+  VALIDATE
+  REJECT
+  LOGIN
+}
+
+model AuditLog {
+  id          String      @id @default(uuid()) @db.Uuid
+  tenantId    String      @db.Uuid
+  actorUserId String?     @db.Uuid
+  action      AuditAction
+  entityType  String
+  entityId    String
+  /// JSON Patch diff (RFC 6902) rather than two full copies
+  patch       Json?
+  ip          String?
+  userAgent   String?
+  requestId   String?
+  createdAt   DateTime    @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actor  User?  @relation(fields: [actorUserId], references: [id])
+
+  @@index([tenantId, entityType, entityId])
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}

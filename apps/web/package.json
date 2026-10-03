@@ -1,0 +1,45 @@
+{
+  "name": "@open-wallet/web",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --port 3000",
+    "build": "next build",
+    "start": "next start --port 3000",
+    "typecheck": "next typegen && tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf .next .turbo node_modules/.cache"
+  },
+  "dependencies": {
+    "@open-wallet/contracts": "workspace:*",
+    "@open-wallet/domain": "workspace:*",
+    "@open-wallet/ui": "workspace:*",
+    "@orpc/client": "^1.15.0",
+    "@orpc/contract": "^1.15.0",
+    "@orpc/openapi-client": "^1.15.0",
+    "@orpc/tanstack-query": "^1.15.0",
+    "@tanstack/react-query": "^5.101.4",
+    "@tanstack/react-table": "^9.1.2",
+    "@tanstack/react-virtual": "^3.14.10",
+    "date-fns": "^4.4.0",
+    "lucide-react": "^1.31.0",
+    "next": "16.3.1",
+    "nuqs": "^2.10.0",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "recharts": "^3.8.0",
+    "sonner": "^2.0.8",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@open-wallet/config": "workspace:*",
+    "@tailwindcss/postcss": "^4",
+    "@tanstack/react-query-devtools": "^5.101.4",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "shadcn": "^4.18.0",
+    "tailwindcss": "^4",
+    "typescript": "^5.9.3"
+  },
+  "description": "Front Next.js — open-wallet"
+}

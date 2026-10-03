@@ -1,0 +1,64 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  open-wallet — development infrastructure
+#
+#  This file contains ONLY infrastructure. The web app and the API run
+#  natively
+#  (`pnpm dev`): the reload cycle of a Node container is never as good as that
+#  of a local process.
+#
+#    docker compose -f infra/docker-compose.dev.yml up -d
+#
+#  Only what the API uses today. No identity provider: password sign-in only
+#  depends on PostgreSQL and Redis; for an SSO, point OIDC_* to an external
+#  provider (.env.example). No object storage either: no feature uses it yet.
+#
+#  Ports are shifted (55xxx/56xxx) to coexist with a PostgreSQL or a Redis
+#  already installed on the machine.
+# ═══════════════════════════════════════════════════════════════════════════
+
+name: open-wallet
+
+x-restart: &restart
+  restart: unless-stopped
+
+services:
+  postgres:
+    <<: *restart
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-open_wallet}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-open_wallet}
+      POSTGRES_DB: ${POSTGRES_DB:-open_wallet}
+      # An accounting database: durability is no joke, even in development.
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+      TZ: Europe/Paris
+      PGTZ: Europe/Paris
+    ports:
+      - '127.0.0.1:${POSTGRES_PORT:-55432}:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-open_wallet} -d ${POSTGRES_DB:-open_wallet}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    <<: *restart
+    image: redis:7-alpine
+    # appendonly: sessions survive a container restart.
+    command: ['redis-server', '--appendonly', 'yes', '--save', '60', '1']
+    ports:
+      - '127.0.0.1:${REDIS_PORT:-56379}:6379'
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  redis-data:
